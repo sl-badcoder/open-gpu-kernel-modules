@@ -58,6 +58,22 @@ static Clock::time_point access(unsigned *page)
     return Clock::now();
 }
 
+// Explicit L2-cached store. The .cg cache operator bypasses L1, and this
+// kernel performs no target reads.
+__global__ void store_l2(unsigned *page, unsigned value)
+{
+    asm volatile("st.global.cg.u32 [%0], %1;" :: "l"(page), "r"(value) : "memory");
+}
+
+static Clock::time_point write_l2(unsigned *page)
+{
+    static unsigned value = 0x10000;
+    store_l2<<<1, 1>>>(page, ++value);
+    check(cudaGetLastError());
+    check(cudaDeviceSynchronize());
+    return Clock::now();
+}
+
 // Keep GPU execution active without issuing data loads or stores. The GPU's
 // nanosecond timer avoids estimating elapsed time from a variable SM clock.
 __global__ void spin_gpu(unsigned long long duration_ns)
@@ -514,6 +530,27 @@ int main(int argc, char **argv)
         }
         report(fd, p, candidates, "no further touch", Clock::now());
         require(physical_address(fd, p.gpu_uuid, page) == physical, "Target physical address changed during H");
+        check_mode();
+
+        // Run the write experiment before I reads the control page on the CPU.
+        std::puts("\nK: L2-cached stores, ten consecutive CURRENT windows");
+        if (control_physical / granularity_bytes != linear_candidate) {
+            write_l2(allocation); // Warm up the store kernel on the control page.
+            report(fd, p, candidates, "control baseline", Clock::now());
+            auto start = write_l2(allocation);
+            report(fd, p, candidates, "write different page", start);
+        }
+        report(fd, p, candidates, "initial baseline", Clock::now());
+        auto start = write_l2(page);
+        report(fd, p, candidates, "warm-up L2 store", start);
+        for (int repetition = 1; repetition <= 10; ++repetition) {
+            std::printf("Repetition %d/10\n", repetition);
+            start = write_l2(page);
+            report(fd, p, candidates, "after L2 store", start);
+        }
+        report(fd, p, candidates, "no further store", Clock::now());
+        require(physical_address(fd, p.gpu_uuid, page) == physical, "Target physical address changed during K");
+        require(physical_address(fd, p.gpu_uuid, allocation) == control_physical, "Control physical address changed during K");
         check_mode();
 
         std::puts("\nI: read-only target accesses through L2, ten consecutive CURRENT windows");
