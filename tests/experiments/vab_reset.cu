@@ -158,10 +158,11 @@ __device__ static void record_read(const unsigned *page, L1Mailbox *mailbox, uns
     mailbox->smids[index] = sm;
 }
 
-// One thread remains on the same SM across CURRENT calls. Two no-read steps
+// One thread remains on the same SM across CURRENT calls. Two no-access steps
 // control for mailbox/launch traffic. The final reference compares L1 and L2
 // with no intervening dump in this same kernel.
-__global__ void l1_reader(const unsigned *page, L1Mailbox *mailbox)
+template<bool Stores>
+__global__ void l1_worker(unsigned *page, L1Mailbox *mailbox)
 {
     complete_step(mailbox, 1); // Ready; no target read.
     for (unsigned step = 2; step <= 16; ++step) {
@@ -181,8 +182,21 @@ __global__ void l1_reader(const unsigned *page, L1Mailbox *mailbox)
             }
         } while (request != step);
 
-        if (step >= 3 && step <= 13)
-            record_read(page, mailbox, step - 3);
+        if (step >= 3 && step <= 13) {
+            if (Stores && step > 3) {
+                // The initial .ca read warms the line before the store-only
+                // windows. .wb uses coherent write-back caching; PTX does
+                // not expose a store restricted to the private L1 cache.
+                unsigned value = 0x20000 + step;
+                asm volatile("st.global.wb.u32 [%0], %1;" :: "l"(page), "r"(value) : "memory");
+                unsigned sm;
+                asm volatile("mov.u32 %0, %%smid;" : "=r"(sm));
+                mailbox->smids[step - 3] = sm;
+            }
+            else {
+                record_read(page, mailbox, step - 3);
+            }
+        }
         else if (step == 15) {
             record_read(page, mailbox, 11);
             record_read(page, mailbox, 12);
@@ -309,6 +323,7 @@ static void wait_for_step(L1Mailbox *mailbox, unsigned step)
     }
 }
 
+template<bool Stores = false>
 static void run_l1_test(int fd, UVM_TEST_DUMP_ACCESS_BITS_PARAMS &p,
                         const std::vector<unsigned> &candidates, unsigned *page)
 {
@@ -319,7 +334,7 @@ static void run_l1_test(int fd, UVM_TEST_DUMP_ACCESS_BITS_PARAMS &p,
     std::memset(host, 0, sizeof(*host));
     try {
         check(cudaHostGetDevicePointer(reinterpret_cast<void **>(&device), host, 0));
-        l1_reader<<<1, 1>>>(page, device);
+        l1_worker<Stores><<<1, 1>>>(page, device);
         check(cudaGetLastError());
         wait_for_step(host, 1);
         report(fd, p, candidates, "initial baseline", Clock::now());
@@ -332,19 +347,24 @@ static void run_l1_test(int fd, UVM_TEST_DUMP_ACCESS_BITS_PARAMS &p,
                 break;
             const char *label = step == 2 ? "mailbox-only control" :
                                 step == 3 ? "warm-up L1 read" :
-                                step == 14 ? "no further read" :
-                                step == 15 ? "same-kernel reference" : "after L1 read";
+                                step == 14 ? (Stores ? "no further store" : "no further read") :
+                                step == 15 ? "same-kernel reference" :
+                                (Stores ? "after write-back store" : "after L1 read");
             if (step >= 4 && step <= 13)
                 std::printf("Repetition %u/10\n", step - 3);
             report(fd, p, candidates, label, Clock::now());
             require(__atomic_load_n(&host->completed, __ATOMIC_ACQUIRE) == step,
-                    "L1 reader stopped during CURRENT; the result is inconclusive");
+                    "L1 worker stopped during CURRENT; the result is inconclusive");
         }
         check(cudaDeviceSynchronize());
         std::puts("Read latency in SM cycles (0 means invalid timing):");
         std::printf("  Warm-up: %llu (SM %u)\n", host->cycles[0], host->smids[0]);
-        for (int i = 1; i <= 10; ++i)
-            std::printf("  Repetition %d/10: %llu (SM %u)\n", i, host->cycles[i], host->smids[i]);
+        for (int i = 1; i <= 10; ++i) {
+            if (Stores)
+                std::printf("  Store %d/10 (SM %u)\n", i, host->smids[i]);
+            else
+                std::printf("  Repetition %d/10: %llu (SM %u)\n", i, host->cycles[i], host->smids[i]);
+        }
         std::printf("  Same-kernel L1-enabled reference: %llu, %llu\n", host->cycles[11], host->cycles[12]);
         std::printf("  Same-kernel L2-only reference: %llu\n", host->cycles[13]);
         for (int i = 1; i < 14; ++i) {
@@ -608,6 +628,11 @@ int main(int argc, char **argv)
         if (prop.canMapHostMemory && prop.major >= 7) {
             run_l1_test(fd, p, candidates, page);
             require(physical_address(fd, p.gpu_uuid, page) == physical, "Target physical address changed during J");
+            check_mode();
+
+            std::puts("\nL: write-back stores to an L1-warmed line in a single persistent kernel");
+            run_l1_test<true>(fd, p, candidates, page);
+            require(physical_address(fd, p.gpu_uuid, page) == physical, "Target physical address changed during L");
             check_mode();
         }
         else {
