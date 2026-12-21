@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Linux/CUDA: distinguish CURRENT-induced clearing from idle-time clearing.
 // Build from repository root:
-// nvcc -O2 -std=c++14 -I kernel-open/nvidia-uvm -I kernel-open/common/inc \
+// nvcc -arch=native -O2 -std=c++14 -I kernel-open/nvidia-uvm -I kernel-open/common/inc \
 //     tests/experiments/vab_reset.cu -o /tmp/vab_reset
 // Requires uvm_enable_builtin_tests=1 at module load and uvm_perf_vab_mode=0.
 // Run on an idle, non-MIG GPU: CUDA_VISIBLE_DEVICES=0 /tmp/vab_reset 1000 256
@@ -76,25 +76,30 @@ static void busy_wait(int sm_count, int wait_ms)
     check(cudaDeviceSynchronize());
 }
 
-// Read one of two nonzero words on the same cache line through L2 (.cg bypasses
-// L1). Make the address depend on the start clock and the end clock depend on
-// the loaded value, so the load cannot move outside the timed interval.
+// Read one of two nonzero words on the same cache line. Make the address depend
+// on the start clock and the end clock depend on the loaded value, so the load
+// cannot move outside the timed interval. .ca permits L1; .cg bypasses it.
+template<bool L1 = false>
 __device__ static unsigned long long measure_read(const unsigned *page)
 {
-    unsigned long long elapsed;
-    asm volatile("{\n\t"
-                 ".reg .u64 start, stop, offset, address;\n\t"
-                 ".reg .u32 value;\n\t"
+    unsigned long long start, address, elapsed;
+    unsigned value;
+    asm volatile("{\n\t.reg .u64 offset;\n\t"
+                 "mov.u64 %0, %%clock64;\n\t"
+                 "and.b64 offset, %0, 4;\n\t"
+                 "add.u64 %1, %2, offset;\n\t"
+                 "}" : "=l"(start), "=l"(address) : "l"(page));
+    if (L1)
+        asm volatile("ld.global.ca.u32 %0, [%1];" : "=r"(value) : "l"(address) : "memory");
+    else
+        asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(value) : "l"(address) : "memory");
+    asm volatile("{\n\t.reg .u64 stop;\n\t"
                  ".reg .pred valid;\n\t"
-                 "mov.u64 start, %%clock64;\n\t"
-                 "and.b64 offset, start, 4;\n\t"
-                 "add.u64 address, %1, offset;\n\t"
-                 "ld.global.cg.u32 value, [address];\n\t"
-                 "setp.ne.u32 valid, value, 0;\n\t"
-                 "mov.u64 stop, start;\n\t"
+                 "setp.ne.u32 valid, %2, 0;\n\t"
+                 "mov.u64 stop, %1;\n\t"
                  "@valid mov.u64 stop, %%clock64;\n\t"
-                 "sub.u64 %0, stop, start;\n\t"
-                 "}" : "=l"(elapsed) : "l"(page) : "memory");
+                 "sub.u64 %0, stop, %1;\n\t"
+                 "}" : "=l"(elapsed) : "l"(start), "r"(value));
     return elapsed;
 }
 
@@ -112,6 +117,63 @@ static Clock::time_point read_page(const unsigned *page, unsigned long long *cyc
     check(cudaGetLastError());
     check(cudaDeviceSynchronize());
     return Clock::now();
+}
+
+// Mapped, pinned system memory. The CPU writes request and the GPU writes
+// completed; each has exactly one writer. No target VRAM writes are needed.
+struct L1Mailbox {
+    alignas(64) unsigned request;
+    alignas(64) unsigned completed;
+    unsigned long long cycles[14];
+    unsigned smids[14];
+};
+
+__device__ static void complete_step(L1Mailbox *mailbox, unsigned step)
+{
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(&mailbox->completed), "r"(step) : "memory");
+}
+
+template<bool L1 = true>
+__device__ static void record_read(const unsigned *page, L1Mailbox *mailbox, unsigned index)
+{
+    unsigned sm;
+    mailbox->cycles[index] = measure_read<L1>(page);
+    asm volatile("mov.u32 %0, %%smid;" : "=r"(sm));
+    mailbox->smids[index] = sm;
+}
+
+// One thread remains on the same SM across CURRENT calls. Two no-read steps
+// control for mailbox/launch traffic. The final reference compares L1 and L2
+// with no intervening dump in this same kernel.
+__global__ void l1_reader(const unsigned *page, L1Mailbox *mailbox)
+{
+    complete_step(mailbox, 1); // Ready; no target read.
+    for (unsigned step = 2; step <= 16; ++step) {
+        unsigned long long start, now;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
+        unsigned request;
+        do {
+            // The request carries no memory payload. Avoid an acquire fence
+            // and keep the polling loads from allocating L1 cache lines.
+            asm volatile("ld.relaxed.sys.global.L1::no_allocate.u32 %0, [%1];"
+                         : "=r"(request) : "l"(&mailbox->request) : "memory");
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+            // Bound the wait even if a CURRENT ioctl stalls until kernel exit.
+            if (request == 0xffffffffU || now - start > 2000000000ULL) {
+                complete_step(mailbox, 0xffffffffU);
+                return;
+            }
+        } while (request != step);
+
+        if (step >= 3 && step <= 13)
+            record_read(page, mailbox, step - 3);
+        else if (step == 15) {
+            record_read(page, mailbox, 11);
+            record_read(page, mailbox, 12);
+            record_read<false>(page, mailbox, 13);
+        }
+        complete_step(mailbox, step);
+    }
 }
 
 // Sweep the rest of the managed allocation through L2 to obtain a cold-read
@@ -218,6 +280,73 @@ static void report(int fd, UVM_TEST_DUMP_ACCESS_BITS_PARAMS &p, const std::vecto
     std::printf("  total_set=%u  request=%8.3f ms  done=%8.3f ms\n", count(bits), ms, end);
 }
 
+static void wait_for_step(L1Mailbox *mailbox, unsigned step)
+{
+    auto deadline = Clock::now() + seconds(3);
+    while (true) {
+        unsigned completed = __atomic_load_n(&mailbox->completed, __ATOMIC_ACQUIRE);
+        if (completed == step)
+            return;
+        require(completed != 0xffffffffU && Clock::now() < deadline,
+                "L1 test handshake timed out; CURRENT may require an idle GPU");
+        std::this_thread::yield();
+    }
+}
+
+static void run_l1_test(int fd, UVM_TEST_DUMP_ACCESS_BITS_PARAMS &p,
+                        const std::vector<unsigned> &candidates, unsigned *page)
+{
+    // Both words must be nonzero for the timer's data-dependent end clock.
+    access(page + 1);
+    L1Mailbox *host, *device;
+    check(cudaHostAlloc(reinterpret_cast<void **>(&host), sizeof(*host), cudaHostAllocMapped));
+    std::memset(host, 0, sizeof(*host));
+    try {
+        check(cudaHostGetDevicePointer(reinterpret_cast<void **>(&device), host, 0));
+        l1_reader<<<1, 1>>>(page, device);
+        check(cudaGetLastError());
+        wait_for_step(host, 1);
+        report(fd, p, candidates, "initial baseline", Clock::now());
+
+        for (unsigned step = 2; step <= 16; ++step) {
+            // The thread waits without target accesses until the next request.
+            __atomic_store_n(&host->request, step, __ATOMIC_RELEASE);
+            wait_for_step(host, step);
+            if (step == 16)
+                break;
+            const char *label = step == 2 ? "mailbox-only control" :
+                                step == 3 ? "warm-up L1 read" :
+                                step == 14 ? "no further read" :
+                                step == 15 ? "same-kernel reference" : "after L1 read";
+            if (step >= 4 && step <= 13)
+                std::printf("Repetition %u/10\n", step - 3);
+            report(fd, p, candidates, label, Clock::now());
+            require(__atomic_load_n(&host->completed, __ATOMIC_ACQUIRE) == step,
+                    "L1 reader stopped during CURRENT; the result is inconclusive");
+        }
+        check(cudaDeviceSynchronize());
+        std::puts("Read latency in SM cycles (0 means invalid timing):");
+        std::printf("  Warm-up: %llu (SM %u)\n", host->cycles[0], host->smids[0]);
+        for (int i = 1; i <= 10; ++i)
+            std::printf("  Repetition %d/10: %llu (SM %u)\n", i, host->cycles[i], host->smids[i]);
+        std::printf("  Same-kernel L1-enabled reference: %llu, %llu\n", host->cycles[11], host->cycles[12]);
+        std::printf("  Same-kernel L2-only reference: %llu\n", host->cycles[13]);
+        for (int i = 1; i < 14; ++i) {
+            if (host->smids[i] != host->smids[0]) {
+                std::puts("INCONCLUSIVE: GPU thread changed SM during the L1 test");
+                break;
+            }
+        }
+    }
+    catch (...) {
+        __atomic_store_n(&host->request, 0xffffffffU, __ATOMIC_RELEASE);
+        cudaDeviceSynchronize();
+        cudaFreeHost(host);
+        throw;
+    }
+    check(cudaFreeHost(host));
+}
+
 int main(int argc, char **argv)
 {
     try {
@@ -226,6 +355,7 @@ int main(int argc, char **argv)
         int mib = argc > 2 ? std::stoi(argv[2]) : 256;
         require(wait_ms > 0 && mib > 0, "Use positive wait and allocation sizes");
         check_mode();
+        check(cudaSetDeviceFlags(cudaDeviceMapHost));
         check(cudaSetDevice(0));
         cudaDeviceProp prop{};
         check(cudaGetDeviceProperties(&prop, 0));
@@ -435,6 +565,16 @@ int main(int argc, char **argv)
             for (int repetition = 1; repetition <= 10; ++repetition)
                 std::printf("  Repetition %d/10: %llu\n", repetition, timings[repetition]);
             std::printf("  Back-to-back reference: %llu, %llu\n", timings[12], timings[13]);
+        }
+
+        std::puts("\nJ: L1-enabled reads in a single persistent kernel, ten consecutive CURRENT windows");
+        if (prop.canMapHostMemory && prop.major >= 7) {
+            run_l1_test(fd, p, candidates, page);
+            require(physical_address(fd, p.gpu_uuid, page) == physical, "Target physical address changed during J");
+            check_mode();
+        }
+        else {
+            std::puts("INCONCLUSIVE: L1 test requires mapped host memory and system-scope GPU synchronization");
         }
         check(cudaFree(allocation));
     }
