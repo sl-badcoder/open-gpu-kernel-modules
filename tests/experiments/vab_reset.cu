@@ -142,9 +142,11 @@ struct L1Mailbox {
     alignas(64) unsigned completed;
     unsigned long long cycles[34];
     unsigned smids[34];
+    unsigned long long store_issue_cycles[10];
+    unsigned long long fence_cycles[2];
 };
 
-enum class PersistentAccess { L1Read, WriteBack, Alternating, Refill };
+enum class PersistentAccess { L1Read, WriteBack, L2Store, Alternating, Refill };
 
 __device__ static void complete_step(L1Mailbox *mailbox, unsigned step)
 {
@@ -160,6 +162,41 @@ __device__ static void record_read(const unsigned *page, L1Mailbox *mailbox, uns
     mailbox->smids[index] = sm;
 }
 
+// Store timing must account for store buffering. Record the clock after the
+// store instruction and after a GPU-scope fence, without reading the target.
+// The latter interval includes the fence overhead, not just the store itself.
+template<bool L2Only>
+__device__ static void record_store(unsigned *page, unsigned value, L1Mailbox *mailbox, unsigned index)
+{
+    unsigned long long start, address, issued, fenced;
+    asm volatile("{\n\t.reg .u64 offset;\n\t"
+                 "mov.u64 %0, %%clock64;\n\t"
+                 "and.b64 offset, %0, 4;\n\t"
+                 "add.u64 %1, %2, offset;\n\t"
+                 "}" : "=l"(start), "=l"(address) : "l"(page));
+    if (L2Only)
+        asm volatile("st.global.cg.u32 [%0], %1;" :: "l"(address), "r"(value) : "memory");
+    else
+        asm volatile("st.global.wb.u32 [%0], %1;" :: "l"(address), "r"(value) : "memory");
+    asm volatile("mov.u64 %0, %%clock64;\n\t"
+                 "membar.gl;\n\t"
+                 "mov.u64 %1, %%clock64;" : "=l"(issued), "=l"(fenced) :: "memory");
+    unsigned sm;
+    asm volatile("mov.u32 %0, %%smid;" : "=r"(sm));
+    mailbox->store_issue_cycles[index - 1] = issued - start;
+    mailbox->cycles[index] = fenced - start;
+    mailbox->smids[index] = sm;
+}
+
+__device__ static unsigned long long measure_fence()
+{
+    unsigned long long start, end;
+    asm volatile("mov.u64 %0, %%clock64;\n\t"
+                 "membar.gl;\n\t"
+                 "mov.u64 %1, %%clock64;" : "=l"(start), "=l"(end) :: "memory");
+    return end - start;
+}
+
 // One thread remains on the same SM across CURRENT calls. Two no-access steps
 // control for mailbox/launch traffic. The final reference compares L1 and L2
 // with no intervening dump in this same kernel.
@@ -169,6 +206,7 @@ __global__ void l1_worker(unsigned *page, L1Mailbox *mailbox)
     constexpr unsigned windows = Mode == PersistentAccess::Refill ? 30 :
                                  Mode == PersistentAccess::Alternating ? 20 : 10;
     constexpr unsigned last_read = 3 + windows;
+    constexpr bool stores = Mode == PersistentAccess::WriteBack || Mode == PersistentAccess::L2Store;
     complete_step(mailbox, 1); // Ready; no target read.
     for (unsigned step = 2; step <= last_read + 3; ++step) {
         unsigned long long start, now;
@@ -187,16 +225,15 @@ __global__ void l1_worker(unsigned *page, L1Mailbox *mailbox)
             }
         } while (request != step);
 
-        if (step >= 3 && step <= last_read) {
-            if (Mode == PersistentAccess::WriteBack && step > 3) {
+        if (stores && (step == 2 || step == last_read + 1)) {
+            mailbox->fence_cycles[step == 2 ? 0 : 1] = measure_fence();
+        }
+        else if (step >= 3 && step <= last_read) {
+            if (stores && step > 3) {
                 // The initial .ca read warms the line before the store-only
                 // windows. .wb uses coherent write-back caching; PTX does
                 // not expose a store restricted to the private L1 cache.
-                unsigned value = 0x20000 + step;
-                asm volatile("st.global.wb.u32 [%0], %1;" :: "l"(page), "r"(value) : "memory");
-                unsigned sm;
-                asm volatile("mov.u32 %0, %%smid;" : "=r"(sm));
-                mailbox->smids[step - 3] = sm;
+                record_store<Mode == PersistentAccess::L2Store>(page, 0x20000 + step, mailbox, step - 3);
             }
             else if (step > 3 && ((Mode == PersistentAccess::Alternating && step % 2 == 1) ||
                                   (Mode == PersistentAccess::Refill && (step - 4) % 3 == 0))) {
@@ -336,7 +373,7 @@ template<PersistentAccess Mode = PersistentAccess::L1Read>
 static void run_l1_test(int fd, UVM_TEST_DUMP_ACCESS_BITS_PARAMS &p,
                         const std::vector<unsigned> &candidates, unsigned *page)
 {
-    constexpr bool stores = Mode == PersistentAccess::WriteBack;
+    constexpr bool stores = Mode == PersistentAccess::WriteBack || Mode == PersistentAccess::L2Store;
     constexpr bool alternating = Mode == PersistentAccess::Alternating;
     constexpr bool refill = Mode == PersistentAccess::Refill;
     constexpr unsigned windows = refill ? 30 : alternating ? 20 : 10;
@@ -359,10 +396,11 @@ static void run_l1_test(int fd, UVM_TEST_DUMP_ACCESS_BITS_PARAMS &p,
             wait_for_step(host, step);
             if (step == last_read + 3)
                 break;
-            const char *label = step == 2 ? "mailbox-only control" :
+            const char *label = step == 2 ? (stores ? "fence-only control" : "mailbox-only control") :
                                 step == 3 ? "warm-up L1 read" :
                                 step == last_read + 1 ? (stores ? "no further store" : "no further read") :
                                 step == last_read + 2 ? "same-kernel reference" :
+                                Mode == PersistentAccess::L2Store ? "after L2-only store" :
                                 stores ? "after write-back store" :
                                 alternating && step % 2 == 1 ? "after L2-only read" : "after L1 read";
             if (refill && step >= 4 && step <= last_read) {
@@ -376,11 +414,16 @@ static void run_l1_test(int fd, UVM_TEST_DUMP_ACCESS_BITS_PARAMS &p,
                     "L1 worker stopped during CURRENT; the result is inconclusive");
         }
         check(cudaDeviceSynchronize());
-        std::puts("Read latency in SM cycles (0 means invalid timing):");
+        std::puts(stores ? "Read and store timing in SM cycles (0 means invalid timing):" :
+                           "Read latency in SM cycles (0 means invalid timing):");
         std::printf("  Warm-up: %llu (SM %u)\n", host->cycles[0], host->smids[0]);
+        if (stores)
+            std::printf("  Fence-only controls (before, after): %llu, %llu\n",
+                        host->fence_cycles[0], host->fence_cycles[1]);
         for (unsigned i = 1; i <= windows; ++i) {
             if (stores)
-                std::printf("  Store %u/10 (SM %u)\n", i, host->smids[i]);
+                std::printf("  Store %u/10: issue=%llu cycles, store+GPU fence=%llu cycles (SM %u)\n",
+                            i, host->store_issue_cycles[i - 1], host->cycles[i], host->smids[i]);
             else if (alternating)
                 std::printf("  Pair %u/10 %s: %llu (SM %u)\n", (i + 1) / 2,
                             i % 2 ? "L1-enabled" : "L2-only", host->cycles[i], host->smids[i]);
@@ -670,6 +713,11 @@ int main(int argc, char **argv)
             std::puts("\nN: L2-only read, L1-enabled read, L1-enabled reread (ten triplets, CURRENT after each)");
             run_l1_test<PersistentAccess::Refill>(fd, p, candidates, page);
             require(physical_address(fd, p.gpu_uuid, page) == physical, "Target physical address changed during N");
+            check_mode();
+
+            std::puts("\nO: timed L2-only stores in a single persistent kernel (comparison for L)");
+            run_l1_test<PersistentAccess::L2Store>(fd, p, candidates, page);
+            require(physical_address(fd, p.gpu_uuid, page) == physical, "Target physical address changed during O");
             check_mode();
         }
         else {
