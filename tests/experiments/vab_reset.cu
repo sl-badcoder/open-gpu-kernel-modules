@@ -140,11 +140,11 @@ static Clock::time_point read_page(const unsigned *page, unsigned long long *cyc
 struct L1Mailbox {
     alignas(64) unsigned request;
     alignas(64) unsigned completed;
-    unsigned long long cycles[24];
-    unsigned smids[24];
+    unsigned long long cycles[34];
+    unsigned smids[34];
 };
 
-enum class PersistentAccess { L1Read, WriteBack, Alternating };
+enum class PersistentAccess { L1Read, WriteBack, Alternating, Refill };
 
 __device__ static void complete_step(L1Mailbox *mailbox, unsigned step)
 {
@@ -166,7 +166,8 @@ __device__ static void record_read(const unsigned *page, L1Mailbox *mailbox, uns
 template<PersistentAccess Mode>
 __global__ void l1_worker(unsigned *page, L1Mailbox *mailbox)
 {
-    constexpr unsigned windows = Mode == PersistentAccess::Alternating ? 20 : 10;
+    constexpr unsigned windows = Mode == PersistentAccess::Refill ? 30 :
+                                 Mode == PersistentAccess::Alternating ? 20 : 10;
     constexpr unsigned last_read = 3 + windows;
     complete_step(mailbox, 1); // Ready; no target read.
     for (unsigned step = 2; step <= last_read + 3; ++step) {
@@ -197,7 +198,8 @@ __global__ void l1_worker(unsigned *page, L1Mailbox *mailbox)
                 asm volatile("mov.u32 %0, %%smid;" : "=r"(sm));
                 mailbox->smids[step - 3] = sm;
             }
-            else if (Mode == PersistentAccess::Alternating && step > 3 && step % 2 == 1) {
+            else if (step > 3 && ((Mode == PersistentAccess::Alternating && step % 2 == 1) ||
+                                  (Mode == PersistentAccess::Refill && (step - 4) % 3 == 0))) {
                 record_read<false>(page, mailbox, step - 3);
             }
             else {
@@ -336,7 +338,8 @@ static void run_l1_test(int fd, UVM_TEST_DUMP_ACCESS_BITS_PARAMS &p,
 {
     constexpr bool stores = Mode == PersistentAccess::WriteBack;
     constexpr bool alternating = Mode == PersistentAccess::Alternating;
-    constexpr unsigned windows = alternating ? 20 : 10;
+    constexpr bool refill = Mode == PersistentAccess::Refill;
+    constexpr unsigned windows = refill ? 30 : alternating ? 20 : 10;
     constexpr unsigned last_read = 3 + windows;
     // Both words must be nonzero for the timer's data-dependent end clock.
     access(page + 1);
@@ -362,6 +365,10 @@ static void run_l1_test(int fd, UVM_TEST_DUMP_ACCESS_BITS_PARAMS &p,
                                 step == last_read + 2 ? "same-kernel reference" :
                                 stores ? "after write-back store" :
                                 alternating && step % 2 == 1 ? "after L2-only read" : "after L1 read";
+            if (refill && step >= 4 && step <= last_read) {
+                const char *labels[] = {"after L2-only read", "after L1-enabled read", "after L1 reread"};
+                label = labels[(step - 4) % 3];
+            }
             if (step >= 4 && step <= last_read)
                 std::printf("Repetition %u/%u\n", step - 3, windows);
             report(fd, p, candidates, label, Clock::now());
@@ -377,6 +384,11 @@ static void run_l1_test(int fd, UVM_TEST_DUMP_ACCESS_BITS_PARAMS &p,
             else if (alternating)
                 std::printf("  Pair %u/10 %s: %llu (SM %u)\n", (i + 1) / 2,
                             i % 2 ? "L1-enabled" : "L2-only", host->cycles[i], host->smids[i]);
+            else if (refill) {
+                const char *labels[] = {"L2-only", "L1-enabled", "L1 reread"};
+                std::printf("  Triplet %u/10 %s: %llu (SM %u)\n", (i + 2) / 3,
+                            labels[(i - 1) % 3], host->cycles[i], host->smids[i]);
+            }
             else
                 std::printf("  Repetition %u/10: %llu (SM %u)\n", i, host->cycles[i], host->smids[i]);
         }
@@ -653,6 +665,11 @@ int main(int argc, char **argv)
             std::puts("\nM: alternate L1-enabled and L2-only reads, each followed by CURRENT (ten pairs)");
             run_l1_test<PersistentAccess::Alternating>(fd, p, candidates, page);
             require(physical_address(fd, p.gpu_uuid, page) == physical, "Target physical address changed during M");
+            check_mode();
+
+            std::puts("\nN: L2-only read, L1-enabled read, L1-enabled reread (ten triplets, CURRENT after each)");
+            run_l1_test<PersistentAccess::Refill>(fd, p, candidates, page);
+            require(physical_address(fd, p.gpu_uuid, page) == physical, "Target physical address changed during N");
             check_mode();
         }
         else {
