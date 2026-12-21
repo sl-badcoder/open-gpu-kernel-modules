@@ -58,6 +58,24 @@ static Clock::time_point access(unsigned *page)
     return Clock::now();
 }
 
+// Keep GPU execution active without issuing data loads or stores. The GPU's
+// nanosecond timer avoids estimating elapsed time from a variable SM clock.
+__global__ void spin_gpu(unsigned long long duration_ns)
+{
+    unsigned long long start, now;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
+    do {
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+    } while (now - start < duration_ns);
+}
+
+static void busy_wait(int sm_count, int wait_ms)
+{
+    spin_gpu<<<sm_count, 32>>>(1000000ULL * wait_ms);
+    check(cudaGetLastError());
+    check(cudaDeviceSynchronize());
+}
+
 static void check_mode()
 {
     std::ifstream mode("/sys/module/nvidia_uvm/parameters/uvm_perf_vab_mode");
@@ -279,6 +297,37 @@ int main(int argc, char **argv)
             report(fd, p, candidates, "third (after wait)", start);
         }
         require(physical_address(fd, p.gpu_uuid, page) == physical, "Target physical address changed during F");
+        check_mode();
+
+        // Warm up the new kernel before taking the first baseline.
+        busy_wait(prop.multiProcessorCount, 1);
+        std::puts("\nG: GPU-active wait WITHOUT dumps (three repetitions)");
+        for (int repetition = 1; repetition <= 3; ++repetition) {
+            std::printf("Repetition %d/3\n", repetition);
+            std::puts("  Control: no target touch, GPU busy, CURRENT");
+            report(fd, p, candidates, "baseline", Clock::now());
+            auto start = Clock::now();
+            busy_wait(prop.multiProcessorCount, wait_ms);
+            report(fd, p, candidates, "after GPU busy", start);
+
+            std::puts("  Experiment: target touch, GPU busy, CURRENT");
+            report(fd, p, candidates, "baseline", Clock::now());
+            start = access(page);
+            busy_wait(prop.multiProcessorCount, wait_ms);
+            report(fd, p, candidates, "after GPU busy", start);
+        }
+        require(physical_address(fd, p.gpu_uuid, page) == physical, "Target physical address changed during G");
+        check_mode();
+
+        std::puts("\nH: repeat touch, CURRENT ten times without waiting");
+        report(fd, p, candidates, "initial baseline", Clock::now());
+        for (int repetition = 1; repetition <= 10; ++repetition) {
+            std::printf("Repetition %d/10\n", repetition);
+            auto start = access(page);
+            report(fd, p, candidates, "after touch", start);
+        }
+        report(fd, p, candidates, "no further touch", Clock::now());
+        require(physical_address(fd, p.gpu_uuid, page) == physical, "Target physical address changed during H");
         check_mode();
         check(cudaFree(allocation));
     }
