@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 #include "uvm_test_ioctl.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -130,17 +131,17 @@ static bool is_set(const Bitmap &bits, unsigned bit)
     return (bits[bit / 64] >> (bit % 64)) & 1;
 }
 
-static bool report(int fd, UVM_TEST_DUMP_ACCESS_BITS_PARAMS &p, unsigned bit,
+static void report(int fd, UVM_TEST_DUMP_ACCESS_BITS_PARAMS &p, const std::vector<unsigned> &candidates,
                    const char *label, Clock::time_point start)
 {
     // Record request time, since the dump itself may take appreciable time.
     double ms = duration<double, std::milli>(Clock::now() - start).count();
     Bitmap bits = current(fd, p);
     double end = duration<double, std::milli>(Clock::now() - start).count();
-    bool set = is_set(bits, bit);
-    std::printf("  %-25s bit=%d  total_set=%u  request=%8.3f ms  done=%8.3f ms\n",
-                label, int(set), count(bits), ms, end);
-    return set;
+    std::printf("  %-25s", label);
+    for (unsigned bit : candidates)
+        std::printf(" bit[%u]=%d", bit, int(is_set(bits, bit)));
+    std::printf("  total_set=%u  request=%8.3f ms  done=%8.3f ms\n", count(bits), ms, end);
 }
 
 int main(int argc, char **argv)
@@ -182,11 +183,18 @@ int main(int argc, char **argv)
         require(ioctl(fd, UVM_TEST_DUMP_ACCESS_BITS, &p) == 0 && p.rmStatus == NV_OK && p.current_bits_length,
                 "VAB bitmap unavailable on this GPU");
         NvU64 physical = physical_address(fd, p.gpu_uuid, page);
+        NvU64 control_physical = physical_address(fd, p.gpu_uuid, allocation);
         std::printf("GPU=%s allocation=%d MiB target=%p physical=0x%llx granularity=%llu KiB wait=%d ms\n",
                     prop.name, mib, static_cast<void *>(page), (unsigned long long)physical,
                     (unsigned long long)p.granularity_size_kb, wait_ms);
+        require(p.granularity_size_kb != 0, "Invalid VAB granularity");
+        NvU64 granularity_bytes = p.granularity_size_kb * 1024;
+        NvU64 linear_candidate = physical / granularity_bytes;
+        std::printf("Zero-based linear mapping hypothesis: target bit=%llu control bit=%llu\n",
+                    (unsigned long long)linear_candidate,
+                    (unsigned long long)(control_physical / granularity_bytes));
 
-        // Find an empirically associated bit, without assuming a physical-to-bit mapping.
+        // Track all rising bits; a launch or unrelated traffic may affect multiple regions.
         current(fd, p); // Discard any initial migration/initialization activity.
         std::this_thread::sleep_for(milliseconds(wait_ms));
         Bitmap before = current(fd, p);
@@ -201,43 +209,62 @@ int main(int argc, char **argv)
         for (unsigned bit : rising)
             std::printf(" %u", bit);
         std::puts("");
-        if (argc < 4 && rising.size() != 1) {
-            std::puts("INCONCLUSIVE: no unique rising bit; repeat or supply an independently mapped bit index.");
+        std::vector<unsigned> candidates = rising;
+        if (argc >= 4) {
+            unsigned long index = std::stoul(argv[3]);
+            require(index < after.size() * 64, "Bit index out of range");
+            candidates = {static_cast<unsigned>(index)};
+        }
+        else if (linear_candidate < after.size() * 64 &&
+                 std::find(candidates.begin(), candidates.end(), linear_candidate) == candidates.end()) {
+            candidates.push_back(static_cast<unsigned>(linear_candidate));
+        }
+        if (candidates.empty()) {
+            std::puts("INCONCLUSIVE: no rising bit and linear candidate outside bitmap; supply a verified bit index.");
             check(cudaFree(allocation));
             return 2;
         }
-        unsigned long index = argc >= 4 ? std::stoul(argv[3]) : rising[0];
-        require(index < after.size() * 64, "Bit index out of range");
-        unsigned bit = static_cast<unsigned>(index);
-        std::printf("Tracking bit %u (%s)\n", bit, argc >= 4 ? "user-supplied" : "empirical candidate");
+        std::sort(candidates.begin(), candidates.end());
+        std::printf("Tracking candidate bits:");
+        for (unsigned bit : candidates)
+            std::printf(" %u", bit);
+        std::puts("");
 
         for (int trial = 1; trial <= 3; ++trial) {
             std::printf("\nTrial %d\n", trial);
             std::puts("A: touch, CURRENT, CURRENT, wait, CURRENT");
-            report(fd, p, bit, "baseline", Clock::now());
+            report(fd, p, candidates, "baseline", Clock::now());
             auto start = access(page);
-            report(fd, p, bit, "first", start);
-            report(fd, p, bit, "second (immediate)", start);
+            report(fd, p, candidates, "first", start);
+            report(fd, p, candidates, "second (immediate)", start);
             std::this_thread::sleep_until(start + milliseconds(wait_ms));
-            report(fd, p, bit, "third (after wait)", start);
+            report(fd, p, candidates, "third (after wait)", start);
 
             std::puts("B: touch, wait WITHOUT dumps, CURRENT");
-            report(fd, p, bit, "baseline", Clock::now());
+            report(fd, p, candidates, "baseline", Clock::now());
             start = access(page);
             std::this_thread::sleep_until(start + milliseconds(wait_ms));
-            report(fd, p, bit, "first (after wait)", start);
+            report(fd, p, candidates, "first (after wait)", start);
 
             std::puts("C: retouch, CURRENT (positive control)");
-            report(fd, p, bit, "baseline", Clock::now());
+            report(fd, p, candidates, "baseline", Clock::now());
             start = access(page);
-            report(fd, p, bit, "first", start);
+            report(fd, p, candidates, "first", start);
 
             std::puts("D: no touch, wait, CURRENT (negative control)");
             start = Clock::now();
-            report(fd, p, bit, "baseline", start);
+            report(fd, p, candidates, "baseline", start);
             std::this_thread::sleep_until(start + milliseconds(wait_ms));
-            report(fd, p, bit, "after wait", start);
+            report(fd, p, candidates, "after wait", start);
+
+            if (control_physical / granularity_bytes != linear_candidate) {
+                std::puts("E: touch different page, CURRENT (kernel launch control)");
+                report(fd, p, candidates, "baseline", Clock::now());
+                start = access(allocation);
+                report(fd, p, candidates, "first", start);
+            }
             require(physical_address(fd, p.gpu_uuid, page) == physical, "Target physical address changed");
+            require(physical_address(fd, p.gpu_uuid, allocation) == control_physical, "Control physical address changed");
             check_mode();
         }
         check(cudaFree(allocation));
