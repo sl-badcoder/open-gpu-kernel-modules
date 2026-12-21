@@ -267,6 +267,19 @@ int main(int argc, char **argv)
             require(physical_address(fd, p.gpu_uuid, allocation) == control_physical, "Control physical address changed");
             check_mode();
         }
+
+        std::puts("\nF: repeat touch, CURRENT, CURRENT, wait, CURRENT ten times");
+        report(fd, p, candidates, "initial baseline", Clock::now());
+        for (int repetition = 1; repetition <= 10; ++repetition) {
+            std::printf("Repetition %d/10\n", repetition);
+            auto start = access(page);
+            report(fd, p, candidates, "first", start);
+            report(fd, p, candidates, "second (immediate)", start);
+            std::this_thread::sleep_until(start + milliseconds(wait_ms));
+            report(fd, p, candidates, "third (after wait)", start);
+        }
+        require(physical_address(fd, p.gpu_uuid, page) == physical, "Target physical address changed during F");
+        check_mode();
         check(cudaFree(allocation));
     }
     catch (const std::exception &error) {
