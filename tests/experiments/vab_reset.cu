@@ -76,18 +76,20 @@ static void busy_wait(int sm_count, int wait_ms)
     check(cudaDeviceSynchronize());
 }
 
-// Read one word through L2 (.cg bypasses L1). The target contains a nonzero
-// value from the earlier writes. Predicate the end timestamp on the loaded
-// value so the load must complete before we record its latency.
+// Read one of two nonzero words on the same cache line through L2 (.cg bypasses
+// L1). Make the address depend on the start clock and the end clock depend on
+// the loaded value, so the load cannot move outside the timed interval.
 __device__ static unsigned long long measure_read(const unsigned *page)
 {
     unsigned long long elapsed;
     asm volatile("{\n\t"
-                 ".reg .u64 start, stop;\n\t"
+                 ".reg .u64 start, stop, offset, address;\n\t"
                  ".reg .u32 value;\n\t"
                  ".reg .pred valid;\n\t"
                  "mov.u64 start, %%clock64;\n\t"
-                 "ld.global.cg.u32 value, [%1];\n\t"
+                 "and.b64 offset, start, 4;\n\t"
+                 "add.u64 address, %1, offset;\n\t"
+                 "ld.global.cg.u32 value, [address];\n\t"
                  "setp.ne.u32 valid, value, 0;\n\t"
                  "mov.u64 stop, start;\n\t"
                  "@valid mov.u64 stop, %%clock64;\n\t"
@@ -390,6 +392,10 @@ int main(int argc, char **argv)
             std::puts("INCONCLUSIVE: timing output may share the target VAB region");
         }
         else {
+            // Both words read by the clock-dependent address must be nonzero.
+            // Initialize the second words before the read-only measurement.
+            access(page + 1);
+            access(allocation + 1);
             // Timing writes go to the existing control page, which E established
             // did not set the target bit. Read timings on the CPU only at the end.
             auto *cycles = reinterpret_cast<unsigned long long *>(allocation + 32);
