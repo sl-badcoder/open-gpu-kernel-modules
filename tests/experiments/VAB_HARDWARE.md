@@ -126,16 +126,14 @@ state and clearing prior aggregation, not a documented fresh hardware epoch.
 `DISABLE_MODE_CLEAR` concerns protected-mode behavior; it is not a periodic reset API.
 Clearing `currentBits` or the cached sample in software does not clear hardware state.
 
-Before implementing windowed recency, establish a supported dump-and-clear/rearm
-contract for the exact GPU, including completion ordering and effects on translation
-and caches. A controlled no-pressure test should record: idle baseline, one known
-region touch, repeated idle dumps, and a second touch of that same resident region.
-Use a verified address-to-bit mapping and isolate unrelated traffic. If bits fall
-without new touches and set again on retouch, that supports rearming, but does not
-by itself prove exact epoch boundaries or cache-hit coverage. Do not create windows
-by repeatedly allocating/freeing the RM resource without a supported contract.
+The controlled `vab_reset.cu` experiment on an RTX 5080 observed clearing on
+consecutive CURRENT dumps and retention for ten seconds without a dump, both
+with the GPU idle and with an active register-only kernel. Ten consecutive
+access/dump pairs repeatedly set the same bit. L2-cached reads and stores set the
+bit; persistent-kernel L1 read hits did not. These results support independent
+observation windows for that GPU; verify reset semantics on other hardware.
 
-With **verified independent windows**, the intended recency algorithm is:
+The recency sampler now assumes independent observation windows:
 
 ```text
 at completed window k:
@@ -145,14 +143,11 @@ at completed window k:
     rank a root by the newest last_seen of the bits it covers
 ```
 
-Consecutive windows `1, 1, 1` then refresh three times. The current implementation
-instead timestamps newly observed set bits (`bits & ~(previous & common)`). It
-would miss refreshes for a continuously active region even if CURRENT already
-produces fresh windows. Change that only after verifying the hardware contract;
-timestamping every set bit in a sticky bitmap would falsely make old data fresh.
-Keep coverage, sample freshness, ownership-generation, and residency-readiness
-checks. Resolution is one sampling window at best, and multiple allocations can
-share a VAB region, so this remains approximate recency rather than exact LRU.
+Consecutive windows `1, 1, 1` refresh three times. Clear bits retain their last
+observed timestamp while history remains valid. Coverage, sample freshness,
+ownership-generation, and residency-readiness checks still apply. Resolution is
+one sampling window at best, and multiple allocations can share a VAB region.
+L1-only accesses may be invisible, so this remains approximate recency.
 
 ## Validation limits
 

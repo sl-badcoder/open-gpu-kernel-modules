@@ -154,10 +154,11 @@ static void vab_sample(uvm_parent_gpu_t *parent_gpu)
         }
         parent_gpu->vab.sample.access_bits[i] = bits;
         parent_gpu->vab.sample.enabled_mask[i] = mask;
-        // Track every sampled mode so entering LRU does not lose accesses
-        // observed while eviction was disabled. Steady set bits never refresh.
+        // Treat each CURRENT dump as an independent observation window, as
+        // verified on RTX 5080. Refresh even consecutive set bits, across all
+        // sampled modes, so entering LRU preserves earlier observations.
         {
-            NvU64 touched = history_valid ? bits & ~(previous & common) : bits;
+            NvU64 touched = bits;
             while (removed) {
                 NvU32 bit = __builtin_ctzll(removed);
                 parent_gpu->vab.last_access_ns[i * 64 + bit] = 0;

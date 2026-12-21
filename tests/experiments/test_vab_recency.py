@@ -16,12 +16,17 @@ CASES = r'''
  uvm_gpu_vab_get_snapshot(&q,&s);assert(s.eviction_enabled&&s.lru_enabled);
  assert(uvm_gpu_vab_get_recency(&q,&s,0,2ULL<<20,first-1,&recency)&&recency==first);
  assert(uvm_gpu_vab_get_recency(&q,&s,2ULL<<20,2ULL<<20,first-1,&recency)&&recency==first);
- // A steady one must not move to MRU on every poll.
- now+=NSEC_PER_MSEC;vab_sample(&q);uvm_gpu_vab_get_snapshot(&q,&s);
- assert(uvm_gpu_vab_get_recency(&q,&s,0,2ULL<<20,first-1,&recency)&&recency==first);
+ // CURRENT clears after each dump, so consecutive set bits record new accesses.
+ dump_bits=3;now+=NSEC_PER_MSEC;NvU64 refreshed=now;vab_sample(&q);uvm_gpu_vab_get_snapshot(&q,&s);
+ assert(uvm_gpu_vab_get_recency(&q,&s,0,2ULL<<20,first-1,&recency)&&recency==refreshed);
+ assert(uvm_gpu_vab_get_recency(&q,&s,4ULL<<20,2ULL<<20,first-1,&recency)&&recency==refreshed);
+ NvU64 other=refreshed;dump_bits=1;now+=NSEC_PER_MSEC;refreshed=now;vab_sample(&q);uvm_gpu_vab_get_snapshot(&q,&s);
+ assert(uvm_gpu_vab_get_recency(&q,&s,0,2ULL<<20,first-1,&recency)&&recency==refreshed);
+ assert(uvm_gpu_vab_get_recency(&q,&s,4ULL<<20,2ULL<<20,first-1,&recency)&&recency==other);
+ // A clear bit retains the last observed access timestamp.
  dump_bits=0;vab_sample(&q);uvm_gpu_vab_get_snapshot(&q,&s);
- assert(uvm_gpu_vab_get_recency(&q,&s,0,2ULL<<20,first-1,&recency)&&recency==first);
- // Transitions observed in mode 1 count when mode 3 is enabled later.
+ assert(uvm_gpu_vab_get_recency(&q,&s,0,2ULL<<20,first-1,&recency)&&recency==refreshed);
+ // Accesses observed in mode 1 count when mode 3 is enabled later.
  uvm_perf_vab_mode=1;dump_bits=1;NvU64 second=now;vab_sample(&q);
  uvm_gpu_vab_get_snapshot(&q,&s);assert(!uvm_gpu_vab_get_recency(&q,&s,0,1,0,&recency));
  uvm_perf_vab_mode=3;uvm_gpu_vab_get_snapshot(&q,&s);
