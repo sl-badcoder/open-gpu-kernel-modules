@@ -76,6 +76,60 @@ static void busy_wait(int sm_count, int wait_ms)
     check(cudaDeviceSynchronize());
 }
 
+// Read one word through L2 (.cg bypasses L1). The target contains a nonzero
+// value from the earlier writes. Predicate the end timestamp on the loaded
+// value so the load must complete before we record its latency.
+__device__ static unsigned long long measure_read(const unsigned *page)
+{
+    unsigned long long elapsed;
+    asm volatile("{\n\t"
+                 ".reg .u64 start, stop;\n\t"
+                 ".reg .u32 value;\n\t"
+                 ".reg .pred valid;\n\t"
+                 "mov.u64 start, %%clock64;\n\t"
+                 "ld.global.cg.u32 value, [%1];\n\t"
+                 "setp.ne.u32 valid, value, 0;\n\t"
+                 "mov.u64 stop, start;\n\t"
+                 "@valid mov.u64 stop, %%clock64;\n\t"
+                 "sub.u64 %0, stop, start;\n\t"
+                 "}" : "=l"(elapsed) : "l"(page) : "memory");
+    return elapsed;
+}
+
+__global__ void timed_read(const unsigned *page, unsigned long long *cycles, bool pair)
+{
+    unsigned long long first = measure_read(page);
+    if (pair)
+        cycles[1] = measure_read(page);
+    cycles[0] = first; // Store the timing in the separate control page.
+}
+
+static Clock::time_point read_page(const unsigned *page, unsigned long long *cycles, bool pair = false)
+{
+    timed_read<<<1, 1>>>(page, cycles, pair);
+    check(cudaGetLastError());
+    check(cudaDeviceSynchronize());
+    return Clock::now();
+}
+
+// Sweep the rest of the managed allocation through L2 to obtain a cold-read
+// reference. Reserve the first MiB for output and skip the target cache line.
+__global__ void sweep_cache(unsigned *allocation, size_t words, const unsigned *target)
+{
+    size_t thread = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned sum = 0;
+    for (size_t i = 1024 * 1024 / sizeof(unsigned) + thread * 8;
+         i < words; i += size_t(gridDim.x) * blockDim.x * 8) {
+        const unsigned *address = allocation + i;
+        if (address < target || address >= target + 32) {
+            unsigned value;
+            asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(value) : "l"(address) : "memory");
+            sum += value;
+        }
+    }
+    allocation[thread] = sum;
+}
+
 static void check_mode()
 {
     std::ifstream mode("/sys/module/nvidia_uvm/parameters/uvm_perf_vab_mode");
@@ -329,6 +383,53 @@ int main(int argc, char **argv)
         report(fd, p, candidates, "no further touch", Clock::now());
         require(physical_address(fd, p.gpu_uuid, page) == physical, "Target physical address changed during H");
         check_mode();
+
+        std::puts("\nI: read-only target accesses through L2, ten consecutive CURRENT windows");
+        std::printf("Reported L2 size: %d KiB\n", prop.l2CacheSize / 1024);
+        if (control_physical / granularity_bytes == linear_candidate) {
+            std::puts("INCONCLUSIVE: timing output may share the target VAB region");
+        }
+        else {
+            // Timing writes go to the existing control page, which E established
+            // did not set the target bit. Read timings on the CPU only at the end.
+            auto *cycles = reinterpret_cast<unsigned long long *>(allocation + 32);
+            read_page(allocation, cycles + 11); // Warm up the read kernel.
+            report(fd, p, candidates, "control baseline", Clock::now());
+            auto start = read_page(allocation, cycles + 11);
+            report(fd, p, candidates, "read different page", start);
+
+            const bool sweep = prop.l2CacheSize > 0 && bytes > 1024 * 1024 + 2 * size_t(prop.l2CacheSize);
+            if (sweep) {
+                sweep_cache<<<256, 128>>>(allocation, bytes / sizeof(unsigned), page);
+                check(cudaGetLastError());
+                check(cudaDeviceSynchronize());
+            }
+            else {
+                std::puts("Allocation too small for a cold-cache reference; measuring repeated reads only");
+            }
+            report(fd, p, candidates, "initial baseline", Clock::now());
+            start = read_page(page, cycles);
+            report(fd, p, candidates, sweep ? "read after cache sweep" : "warm-up read", start);
+            for (int repetition = 1; repetition <= 10; ++repetition) {
+                std::printf("Repetition %d/10\n", repetition);
+                start = read_page(page, cycles + repetition);
+                report(fd, p, candidates, "after read", start);
+            }
+            report(fd, p, candidates, "no further read", Clock::now());
+            start = read_page(page, cycles + 12, true);
+            report(fd, p, candidates, "two reads in one kernel", start);
+            require(physical_address(fd, p.gpu_uuid, page) == physical, "Target physical address changed during I");
+            require(physical_address(fd, p.gpu_uuid, allocation) == control_physical, "Control physical address changed during I");
+            check_mode();
+
+            unsigned long long timings[14];
+            std::memcpy(timings, cycles, sizeof(timings));
+            std::printf("Read latency in SM cycles (0 means invalid timing):\n");
+            std::printf("  %s: %llu\n", sweep ? "After cache sweep" : "Warm-up", timings[0]);
+            for (int repetition = 1; repetition <= 10; ++repetition)
+                std::printf("  Repetition %d/10: %llu\n", repetition, timings[repetition]);
+            std::printf("  Back-to-back reference: %llu, %llu\n", timings[12], timings[13]);
+        }
         check(cudaFree(allocation));
     }
     catch (const std::exception &error) {
